@@ -33,6 +33,10 @@ class MonthNotFoundError(ValueError):
     """Raised when a well-formed month has no data."""
 
 
+class ScorecardConsistencyError(RuntimeError):
+    """Raised when composed reads contradict verified scorecard state."""
+
+
 class DealerNotFoundError(ValueError):
     """Raised when a requested dealer does not exist."""
 
@@ -1272,6 +1276,16 @@ def get_dealer_funnel_opportunities(month, limit=None, min_leads=0):
     )
 
 
+def _previous_calendar_month(month):
+    """Return the predecessor of a validated month, or None for 0000-01."""
+    year, month_number = map(int, month.split("-"))
+    if month_number > 1:
+        return f"{year:04d}-{month_number - 1:02d}"
+    if year > 0:
+        return f"{year - 1:04d}-12"
+    return None
+
+
 def get_dealer_funnel_movement(month, limit=None, min_leads=0):
     """Rank comparable dealers by signed month-over-month conversion change.
 
@@ -1319,13 +1333,7 @@ def get_dealer_funnel_movement(month, limit=None, min_leads=0):
             f"Expected an integer between 0 and {MAX_LIMIT}."
         )
 
-    year, month_number = map(int, month.split("-"))
-    if month_number > 1:
-        prior_month = f"{year:04d}-{month_number - 1:02d}"
-    elif year > 0:
-        prior_month = f"{year - 1:04d}-12"
-    else:
-        prior_month = None
+    prior_month = _previous_calendar_month(month)
 
     query = text("""
         WITH month_status AS (
@@ -1437,3 +1445,148 @@ def get_dealer_funnel_movement(month, limit=None, min_leads=0):
     return result.loc[result["rank"].notna()].drop(
         columns=["current_month_exists", "prior_month_exists"]
     )
+
+
+def get_dealer_funnel_scorecard(dealer_id, month):
+    """Compose one dealer's 22-field monthly funnel scorecard.
+
+    Validate month format, then dealer identity, then lead-defined month
+    existence. Population counts are unbounded and network-wide. Missing
+    observations remain null; an empty eligible population is zero.
+
+    Prior information is independent of movement eligibility. January of
+    year zero has no representable predecessor. Reuse Day 34 opportunity
+    values and Day 35 movement values without recomputing their ranking keys.
+    For nonqualifying dealers the descriptive gap is the difference of the
+    available rates, clamped at zero to avoid positive rounding residue.
+
+    Composition uses independent reads, not a common transaction snapshot.
+    Contradictory not-found exceptions after existence checks are internal
+    failures. Concurrent changes without an observable contradiction may
+    still affect the result.
+    """
+    _validate_month(month)
+
+    identity = pd.read_sql(
+        text("""
+            SELECT dealer_id, dealer_name, region,
+                   EXISTS (
+                       SELECT 1 FROM leads_monthly WHERE month = :month
+                   ) AS month_exists
+            FROM dealers
+            WHERE dealer_id = :dealer_id
+        """),
+        get_engine(),
+        params={"dealer_id": dealer_id, "month": month},
+    )
+    if identity.empty:
+        raise DealerNotFoundError(f"Dealer {dealer_id} not found")
+    dealer = to_records(identity)[0]
+    if not dealer["month_exists"]:
+        raise MonthNotFoundError(f"Month {month} not found")
+
+    def select_one(frame, column, value, *, required=False):
+        rows = to_records(frame.loc[frame[column] == value])
+        if len(rows) > 1 or (required and not rows):
+            raise ScorecardConsistencyError(
+                f"Expected a unique {column}={value!r} scorecard component"
+            )
+        return rows[0] if rows else None
+
+    def optional_int(value):
+        return None if value is None else int(value)
+
+    def optional_float(value):
+        return None if value is None else float(value)
+
+    prior_month = _previous_calendar_month(month)
+    try:
+        current = select_one(
+            get_dealer_funnel_history(dealer_id, start=month, end=month),
+            "month",
+            month,
+            required=True,
+        )
+        regional = select_one(
+            get_regional_funnel_snapshot(month),
+            "region",
+            dealer["region"],
+            required=True,
+        )
+        ranking = get_dealer_funnel_ranking(month, limit=None, min_leads=0)
+        opportunities = get_dealer_funnel_opportunities(
+            month,
+            limit=None,
+            min_leads=0,
+        )
+        ranked = select_one(ranking, "dealer_id", dealer_id)
+        opportunity = select_one(opportunities, "dealer_id", dealer_id)
+
+        prior = None
+        movement = None
+        movements = None
+        if prior_month is not None:
+            prior = select_one(
+                get_dealer_funnel_history(
+                    dealer_id,
+                    start=prior_month,
+                    end=prior_month,
+                ),
+                "month",
+                prior_month,
+            )
+            if prior is not None:
+                movements = get_dealer_funnel_movement(
+                    month,
+                    limit=None,
+                    min_leads=0,
+                )
+                movement = select_one(movements, "dealer_id", dealer_id)
+    except (MonthNotFoundError, DealerNotFoundError) as error:
+        raise ScorecardConsistencyError(
+            "Scorecard resource availability changed during composition"
+        ) from error
+
+    current_rate = optional_float(current["lead_to_sale_pct"])
+    regional_rate = optional_float(regional["lead_to_sale_pct"])
+    gap = None
+    if opportunity is not None:
+        gap = float(opportunity["conversion_gap_pp"])
+    elif current_rate is not None and regional_rate is not None:
+        gap = min(0.0, regional_rate - current_rate)
+
+    record = {
+        "dealer_id": int(dealer["dealer_id"]),
+        "dealer_name": dealer["dealer_name"],
+        "region": dealer["region"],
+        "month": month,
+        "leads": optional_int(current["leads"]),
+        "test_drives": optional_int(current["test_drives"]),
+        "units_sold": optional_int(current["units_sold"]),
+        "test_drive_rate_pct": optional_float(current["test_drive_rate_pct"]),
+        "drive_to_sale_pct": optional_float(current["drive_to_sale_pct"]),
+        "lead_to_sale_pct": current_rate,
+        "conversion_rank": int(ranked["rank"]) if ranked is not None else None,
+        "ranked_dealers": len(ranking),
+        "regional_lead_to_sale_pct": regional_rate,
+        "lead_to_sale_gap_pp": gap,
+        "estimated_opportunity_units": (
+            float(opportunity["estimated_opportunity_units"])
+            if opportunity is not None
+            else None
+        ),
+        "opportunity_rank": (
+            int(opportunity["rank"]) if opportunity is not None else None
+        ),
+        "opportunity_dealers": len(opportunities),
+        "prior_month": prior_month if prior is not None else None,
+        "prior_lead_to_sale_pct": (
+            optional_float(prior["lead_to_sale_pct"]) if prior is not None else None
+        ),
+        "lead_to_sale_change_pp": (
+            float(movement["conversion_change_pp"]) if movement is not None else None
+        ),
+        "movement_rank": int(movement["rank"]) if movement is not None else None,
+        "movement_dealers": len(movements) if movements is not None else None,
+    }
+    return pd.DataFrame([record], dtype=object)
