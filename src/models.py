@@ -386,3 +386,96 @@ class RankedDealerMovement(BaseModel):
     rank: int = Field(
         description="Global movement rank; 1 represents the largest deterioration."
     )
+
+
+class DealerFunnelScorecard(BaseModel):
+    """One dealer's funnel, ranking, benchmark, opportunity and movement for a month."""
+
+    dealer_id: int = Field(
+        ...,
+        description="Unique dealer identifier.",
+    )
+    dealer_name: str = Field(
+        ...,
+        description="Dealer business name.",
+    )
+    region: str = Field(
+        ...,
+        description="Dealer sales region.",
+    )
+    month: str = Field(
+        ...,
+        description="Reporting month in YYYY-MM format.",
+    )
+    leads: int | None = Field(
+        ...,
+        description="Recorded leads in the reporting month. Null when the dealer has no lead row.",
+    )
+    test_drives: int | None = Field(
+        ...,
+        description="Recorded test drives in the reporting month. Null when the dealer has no lead row.",
+    )
+    units_sold: int | None = Field(
+        ...,
+        description="Aggregated vehicle sales in the reporting month. Null when the dealer has no sales rows.",
+    )
+    test_drive_rate_pct: float | None = Field(
+        ...,
+        description="Test drives as a percentage of leads. Null when leads are missing or zero.",
+    )
+    drive_to_sale_pct: float | None = Field(
+        ...,
+        description="Units sold as a percentage of test drives. Null when sales are missing or test drives are missing or zero.",
+    )
+    lead_to_sale_pct: float | None = Field(
+        ...,
+        description="Units sold as a percentage of leads. Null when sales are missing or leads are missing or zero.",
+    )
+    conversion_rank: int | None = Field(
+        ...,
+        description="Network rank by lead-to-sale conversion; 1 is the highest. Null when the dealer's conversion is undefined.",
+    )
+    ranked_dealers: int = Field(
+        ...,
+        description="Number of dealers with a defined lead-to-sale conversion in the reporting month.",
+    )
+    regional_lead_to_sale_pct: float | None = Field(
+        ...,
+        description="Regional units sold as a percentage of regional leads. Null when the regional benchmark is unavailable.",
+    )
+    lead_to_sale_gap_pp: float | None = Field(
+        ...,
+        description="Regional minus dealer lead-to-sale rate, in percentage points. Positive only for dealers below the benchmark; zero or negative otherwise. Null when either rate is unavailable.",
+    )
+    estimated_opportunity_units: float | None = Field(
+        ...,
+        description="Estimated units the dealer would add at the regional rate. Null unless the dealer is below its regional benchmark.",
+    )
+    opportunity_rank: int | None = Field(
+        ...,
+        description="Network rank by estimated opportunity units; 1 is the largest. Null unless the dealer is below its regional benchmark.",
+    )
+    opportunity_dealers: int = Field(
+        ...,
+        description="Number of dealers below their regional benchmark in the reporting month.",
+    )
+    prior_month: str | None = Field(
+        ...,
+        description="Immediately preceding calendar month in YYYY-MM format. Null when that month has no lead data.",
+    )
+    prior_lead_to_sale_pct: float | None = Field(
+        ...,
+        description="Prior-month units sold as a percentage of leads. Null when unavailable.",
+    )
+    lead_to_sale_change_pp: float | None = Field(
+        ...,
+        description="Reporting-month minus prior-month lead-to-sale rate, in percentage points; negative values are deterioration. Null when the dealer is not comparable in both months.",
+    )
+    movement_rank: int | None = Field(
+        ...,
+        description="Network movement rank; 1 represents the largest deterioration. Null when the dealer is not comparable.",
+    )
+    movement_dealers: int | None = Field(
+        ...,
+        description="Number of dealers comparable in both months. Null when the prior month has no lead data.",
+    )

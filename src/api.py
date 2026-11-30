@@ -23,6 +23,7 @@ from db import (
     get_dealer_funnel_movement,
     get_dealer_funnel_opportunities,
     get_dealer_funnel_ranking,
+    get_dealer_funnel_scorecard,
     get_dealer_performance_history,
     get_model_performance,
     get_monthly_dealer_ranking,
@@ -38,6 +39,7 @@ from db import (
 )
 from models import (
     Dealer,
+    DealerFunnelScorecard,
     DealerMonthlyFunnel,
     ModelMonthlyPerformance,
     MonthlyPerformance,
@@ -162,6 +164,44 @@ def dealer_funnel_history(
         ) from error
 
     return to_records(history)
+
+
+@app.get(
+    "/dealers/{dealer_id}/funnel/scorecard",
+    response_model=DealerFunnelScorecard,
+)
+def dealer_funnel_scorecard(
+    dealer_id: int,
+    month: str = Query(
+        ...,
+        pattern=MONTH_QUERY_PATTERN,
+        description="Month in YYYY-MM format.",
+    ),
+):
+    """
+    Return one dealer's funnel scorecard for one month.
+
+    Malformed input returns 422 through validation, an unknown dealer or a
+    month without lead data returns 404 (the dealer is checked first), and
+    an internal consistency failure returns 500.
+    """
+    try:
+        scorecard = get_dealer_funnel_scorecard(dealer_id, month)
+    except InvalidMonthError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=str(error),
+        ) from error
+    except (DealerNotFoundError, MonthNotFoundError) as error:
+        raise HTTPException(
+            status_code=404,
+            detail=str(error),
+        ) from error
+
+    records = to_records(scorecard)
+    if len(records) != 1:
+        raise RuntimeError("Scorecard query must return exactly one row")
+    return records[0]
 
 
 @app.get("/dealers/at-risk", response_model=list[RankedDealer])
