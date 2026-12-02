@@ -69,6 +69,8 @@ The dataset includes:
 - [x] Day 34: Dealer funnel opportunities (`GET /performance/funnel/opportunities?month=YYYY-MM`) with complete regional benchmarks, estimated additional units, deterministic ranking, mutation testing, and CI
 - [x] Day 35: Dealer funnel movement (`GET /performance/funnel/movement?month=YYYY-MM`) with adjacent-month comparison, signed percentage-point ranking, two-month eligibility, deterministic precision, mutation testing, and CI
 - [x] Day 36: Dealer funnel scorecard (`GET /dealers/{dealer_id}/funnel/scorecard?month=YYYY-MM`) with one flat 22-field record composed from the funnel history, regional benchmark, ranking, opportunity and movement reads, dealer-first 404 precedence, a dedicated consistency error mapped to 500, mutation testing, and CI
+- [x] Day 37: Dealer action plan — pure rule engine, validated database composition and nested API response (`GET /dealers/{dealer_id}/funnel/actions?month=YYYY-MM`), targeted mutation testing and CI
+- [ ] Day 38: Design and contract first; scope to be decided
 - [x] Week 3: FastAPI
 - [ ] Week 4: Automotive Dealer Analytics API
 - [ ] Later: LLM APIs, RAG, agents, Docker, Azure
@@ -77,7 +79,7 @@ The dataset includes:
 
 - `scripts/generate_dealer_data.py` generates the synthetic dataset
 - `data/` contains generated CSV files and the dealer scorecard output
-- `src/` contains the analysis scripts, reusable database module (`db.py`), Pydantic response models (`models.py`), and FastAPI app (`api.py`)
+- `src/` contains the analysis scripts, pure action engine (`actions.py`), reusable database module (`db.py`), Pydantic response models (`models.py`), and FastAPI app (`api.py`)
 - `sql/` contains the PostgreSQL schema, loader, views, and SQL analysis queries
 - `tests/` contains pytest coverage for the database/query layer and FastAPI endpoints
 - `pytest.ini` configures pytest discovery and adds `src/` to the Python import path
@@ -191,6 +193,7 @@ Interactive documentation is available at http://127.0.0.1:8000/docs.
 | `GET /performance/funnel/opportunities` | Ranks dealers strictly below their complete regional lead-to-sale benchmark for a required `month=YYYY-MM`, by estimated additional units descending then dealer ID ascending. Inclusive `min_leads` (default 0) filters before ranking; optional `limit` trims afterward. Both filters are bounded by signed PostgreSQL `bigint` maximum; `limit` must be positive. Invalid parameters return 422, absent lead months return 404, and existing months without eligible dealers return `200 []`. |
 | `GET /performance/funnel/movement` | Compares lead-to-sale conversion with the immediately preceding calendar month for a required `month=YYYY-MM`. Both months must have lead rows; eligible dealers need positive leads and aggregated sales in both months. Inclusive `min_leads` (default 0) applies to both months before ranking by signed percentage-point change ascending, then dealer ID ascending. Optional `limit` trims after ranking; both bounds use signed PostgreSQL `bigint` maximum. Invalid parameters return 422; absent reporting or prior months return 404; existing months without comparable dealers return `200 []`. |
 | `GET /dealers/{dealer_id}/funnel/scorecard` | Returns one flat 22-field scorecard for one dealer and one required `month=YYYY-MM`: funnel counts and rates, network conversion rank, regional benchmark gap, estimated opportunity units and rank, and month-over-month movement with its rank. Six fields are never null; sixteen are required but nullable. A malformed month or non-integer dealer id returns 422 before the database; an unknown dealer returns 404 (checked before the month); a month with no lead rows returns 404; an internal consistency failure returns 500 without exposing details. |
+| `GET /dealers/{dealer_id}/funnel/actions` | Returns one nested `DealerActionPlan` for required `month=YYYY-MM`, with two stage assessments and up to five ordered investigation actions (schema bound; current rules produce at most three). No limit or minimum-leads filter. Invalid input returns 422; unknown dealer or absent lead month returns 404 (dealer first); consistency and unexpected errors return 500 without internal details. Missing prior month is valid. |
 | `GET /dealers/at-risk` | Returns the 20 sales-risk or inventory-risk dealers, ranked from most to least urgent. Optional `limit` accepts values from 1 through `2**63 - 1` and keeps the global ranks; zero, non-integers, or values above the PostgreSQL `bigint` maximum return 422 |
 | `GET /performance` | Returns dealer sales and target performance for the required `month` (`YYYY-MM`), for any month from 2024-10 to 2026-09. A malformed month returns 422, a well-formed month with no data returns 404, and target and achievement stay nullable. |
 | `GET /dealers/{dealer_id}/performance` | Returns one dealer's monthly sales and target history, oldest first. Optional `start` and `end` parameters use `YYYY-MM` and are inclusive. With no bounds, all 24 months are returned. An unknown dealer returns 404; malformed bounds, `start > end`, or a non-integer dealer id return 422. A valid dealer with no rows in the requested window returns `200 []`. |
@@ -293,6 +296,93 @@ A not-found error raised by a composed read after the existence checks, a duplic
 curl "http://127.0.0.1:8000/dealers/101/funnel/scorecard?month=2026-09"
 ```
 
+### Dealer action plan
+
+`GET /dealers/{dealer_id}/funnel/actions?month=YYYY-MM` turns the composed
+funnel scorecard into a deterministic set of managerial investigations.
+It is rule-based decision support, not an LLM, a causal diagnosis or a
+forecast. The pure `build_action_plan(ActionInputs(...))` engine in
+`src/actions.py` uses frozen inputs and results, an immutable action catalog
+and exact `Fraction` arithmetic. It has no database or framework dependencies.
+`get_dealer_funnel_actions(dealer_id, month)` in `src/db.py` composes the
+scorecard and regional snapshot, validates consistency and calls the engine
+once. Authoritative displayed rates, opportunity units and prior-month change
+are passed through rather than recomputed. The API calls this function once
+and returns its JSON-native dictionary, without `to_records()` or duplicated
+business rules.
+
+```bash
+curl "http://127.0.0.1:8000/dealers/101/funnel/actions?month=2026-09"
+```
+
+The response is one object, not a list. All fields are required even when
+nullable; there are no response-model defaults or cross-field validators.
+
+| Model | Required fields (nullable fields included) |
+|---|---|
+| `DealerActionPlan` (13; 6 nullable) | `dealer_id`, `dealer_name`, `region`, `month`, `conversion_status`, `lead_to_sale_pct`, `regional_lead_to_sale_pct`, `estimated_opportunity_units`, `prior_lead_to_sale_pct`, `lead_to_sale_change_pp`, `stage_diagnosis`, `stages`, `actions` |
+| `StageAssessmentItem` (6; 4 nullable) | `stage`, `dealer_rate_pct`, `regional_rate_pct`, `relative_rate`, `assessment`, `reason` |
+| `DealerAction` (13; 6 nullable) | `sequence`, `code`, `category`, `stage`, `title`, `investigation_prompt`, `dealer_value`, `comparison_value`, `comparison_basis`, `missing_fields`, `scenario_units`, `scenario_status`, `scenario_reason` |
+
+Exactly two stage assessments are returned in funnel order (`test_drive`,
+`sale`), and at most five actions (schema bound; current rules produce at
+most three), with consecutive sequences starting at 1.
+The overall conversion status is `conversion_undefined` if the dealer rate
+is undefined, `benchmark_unavailable` if only the regional benchmark is
+undefined, otherwise `below_benchmark` or `at_or_above_benchmark`.
+Stages are assessed independently: `below_benchmark`,
+`at_or_above_benchmark` or `not_assessable`. Relative rate is the dealer
+stage rate divided by the regional stage rate (not a percentage-point gap).
+A defined zero regional rate is at-or-above benchmark with null relative
+rate. Missing or zero denominators are not treated as zero conversion.
+`stage_diagnosis` identifies the below-benchmark stage with the lowest
+relative rate, `both` for an exact tie, or null when neither stage is below.
+A stage can be below its benchmark even when overall conversion is not.
+
+| Action code | Trigger |
+|---|---|
+| `DATA_REPORTING_CHECK` | Dealer lead or sales records missing |
+| `LEAD_ACTIVITY_CHECK` | Dealer leads are zero |
+| `TEST_DRIVE_CONVERSION_REVIEW` | Lead-to-test-drive stage below benchmark |
+| `SALE_CONVERSION_REVIEW` | Test-drive-to-sale stage below benchmark |
+| `CONVERSION_DECLINE_REVIEW` | Authoritative adjacent-month conversion change is negative |
+
+Reporting checks precede lead-activity checks, then stage reviews ordered
+by worst relative shortfall (funnel order breaks ties), then the decline
+review. An empty action list is valid. Missing inputs and undefined scenarios
+have explicit reason codes; missing fields are reported in funnel order.
+The month-format/dealer-existence/reporting-month precedence is inherited from the scorecard;
+invalid parameters return 422, unknown dealer or absent lead month 404,
+and consistency failures (including `ActionPlanConsistencyError`) return
+plain HTTP 500. Missing prior month does not prevent a plan. The two stage assessments
+are always present; missing data is not interpreted as poor performance.
+
+#### Worked example (constructed counts, not observed data)
+
+| Metric | Dealer | Region |
+|---|---:|---:|
+| Leads | 100 | 1000 |
+| Test drives | 20 | 300 |
+| Units sold | 4 | 150 |
+| Lead-to-test-drive | 20% | 30% |
+| Test-drive-to-sale | 20% | 50% |
+| Lead-to-sale | 4% | 15% |
+
+Relative rates are 2/3 and 2/5, so the sale stage is diagnosed as the
+larger relative shortfall. Review sale conversion first, then test-drive
+conversion. If the prior-month change is negative, append a decline review.
+The overall benchmark opportunity is `100 * 0.15 - 4 = 11` units. The
+single-stage test-drive scenario holds the dealer's close rate fixed:
+`100 * 0.30 * 0.20 - 4 = 2` units. The sale scenario holds test drives fixed:
+`20 * 0.50 - 4 = 6` units. These are separate what-if estimates; they must
+not be summed as a decomposition of the overall opportunity (the joint
+scenario has an interaction of 3 units). Scenario status is `estimated`,
+`undefined` or `not_applicable`; zero test drives or missing sales can
+make the test-drive scenario undefined. Non-stage actions have no scenario.
+All ratios are same-month operational measures, not cohort probabilities,
+and can exceed 100%. The actions identify questions to investigate, not
+proven causes or promised additional sales.
+
 ## Testing
 
 The pytest suite covers the reusable PostgreSQL query layer, FastAPI endpoints, response models, shared validation contracts and regression behavior. Day 30 added 44 regional-funnel database tests and 21 API/model tests covering 24-month oracle parity, aggregation grain, regional completeness, ratio-of-sums rates, JSON types, OpenAPI contracts, month validation, null handling, response coercion and existing-route regressions. Day 29 added 19 database tests for monthly vehicle-model aggregation and 17 API/model tests covering database parity, JSON types, OpenAPI contracts, month validation, null handling, response validation, NaN-to-null serialization and transactional zero-unit behavior. Day 30 database mutation testing killed all 29 implemented non-equivalent mutants and API/model mutation testing killed all 17 mutants with no survivors. For Day 29, database mutation testing killed all 10 non-equivalent mutants with one equivalent survivor; API/model mutation testing killed all 13 non-equivalent mutants with one equivalent raw `to_dict("records")` survivor because Pydantic normalizes NaN to JSON null. Day 28 added 8 focused `/dealers/at-risk` large-limit regression tests covering three valid values above the former 32-bit ceiling, API parity with the unbounded ranking, the one-above-`bigint` 422 boundary, and the SQL `bigint` cast contract. Day 27 added 12 direct `monthly_performance_rollup` view-contract tests, 1 consumer-contract test, 1 load-script statistics guard and 1 JIT-aware plan-cost guard. Day 32 added network-wide funnel query and API coverage for inclusive range filtering, valid empty windows, ratio-of-network-sums behavior, lead/sales completeness, required-but-nullable response validation, NaN-to-null serialization, OpenAPI contracts and shared month validation. Database mutation testing killed all 31 focused non-equivalent mutants after one initial survivor, the removed `bigint` cast, was closed by a count-column dtype test. For the API/model layer, 36 route/model mutants plus two inline-regex contract probes were killed; one initial survivor, the 422 `detail` text, was closed with exact assertions, while removing exception chaining was treated as behaviorally equivalent. Day 31 added dealer-funnel view, query-layer and API coverage, including missing-data semantics, inclusive range filtering, required-but-nullable response validation, NaN-to-null serialization and OpenAPI contracts. Day 32 finished with 1138 local passes and 1 JIT-only skip; CI passed all 1139 tests.
@@ -304,6 +394,32 @@ Day 34 added 238 database opportunity tests, 159 API tests and one centralized m
 Day 35 added 196 database movement tests, 175 API tests and one centralized month-contract case (372 new tests). The final database campaign killed 49/50 mutants (43 behavioral-classified, six structural); M14 replacing `ROW_NUMBER()` with `RANK()` is equivalent under the unique complete ordering keys. The API campaign killed 48/49 (44 behavioral-classified, including B06/B14 serialized field-order changes, three OpenAPI contract-only and one structural A17); E01 removing exception chaining is equivalent for the public HTTP status/body, not traceback observability. Combined: 97/99 killed, 97.98% raw and 100% adjusted after two justified equivalents. No unresolved survivors or execution errors were reported. API RED: 171 failed, 24 passed; GREEN and restored controls: 195 passed. Final local regression: 2292 passed, one JIT-only skip; CI #52 passed all 2293 tests in 24.72s. These are targeted mutation scores, not exhaustive coverage.
 
 Day 36 added 119 database scorecard tests, 198 API tests and one centralized month-contract case (318 new tests). The database suite checks the 960 dealer-months against an independent Fraction oracle and reconciles composed metrics; the API oracle covers 40 dealers across two months, with separate database parity checks for three sampled dealers across 24 months. Final targeted campaigns: DB 41/41 and API 104/104 (99 behavioral-classified, two contract-only and three structural-only); combined 145/145 (100%), zero survivors or execution errors. API RED: 191 failed, 28 passed; GREEN and restored controls: 219 passed. Final local regression: 2610 passed, one JIT-only skip; CI #54 passed 2412 tests and CI #55 passed 2611 tests in 62.35s. These are targeted scores, not exhaustive defect coverage.
+
+Day 37 added the pure dealer action engine (169 cases), database composition
+(292 cases), and API/model contracts (338 new API cases plus one shared
+month-contract case), for 800 new tests. Official local regression: 3410 passed,
+one authorized JIT-only skip; CI #59 passed all 3411 tests in 110.95s.
+
+| Phase | Code commit | CI | New tests | Targeted kills / executed |
+|---|---|---|---:|---:|
+| 37A: pure engine | `efc24b3` | #57: 2780 | 169 | 63/63 |
+| 37B: database composition | `6700cad` | #58: 3072 | 292 | 67/76 |
+| 37C: API and models | `e583931` | #59: 3411 | 339 | 164/164 |
+| Total | | | 800 | 294/303 |
+
+The combined formal campaigns produced 286 behavioral kills and eight
+accepted exception-only kills (all in 37B), with nine justified equivalent
+or unreachable 37B mutants, no unresolved survivors and no execution errors.
+Raw targeted score: 97.03%; adjusted: 100% (294/294). These scores apply only
+to the selected mutation definitions and their documented assumptions.
+The official 37C campaign used an isolated database and disposable checkout;
+all 164 mutants were killed by designated behavioral tests, and both
+558-test controls passed. All four integrity audits passed. Independent
+review of the candidate, installer and mutation runner approved the changes.
+The independent Linux full campaign used runner Rev1; the official macOS
+campaign used Rev2, which passed all 32 safety tests. Evidence is preserved
+outside the repository, including 46 sealed RED entries and 580 sealed
+GREEN entries for 37C. No SQL schema, view, or dataset changes were made.
 
 The PostgreSQL database, tables, data, and views must be built before running the integration tests.
 
@@ -348,18 +464,19 @@ The current test suite covers:
 - response-model enforcement and JSON numeric type guarantees
 - network-wide monthly aggregation matched independently against the source CSVs and reconciled to the sum of the five regional rows
 - network trend range filtering, empty-window behavior, strict query-validation locations, nullable target serialization and existing `/performance` route regression
-- month-format contract tests: the centralized contract covers all nineteen FastAPI month parameters using the same shared strict ASCII `YYYY-MM` pattern, and the rule's values are pinned
+- month-format contract tests: the centralized contract covers all twenty FastAPI month parameters using the same shared strict ASCII `YYYY-MM` pattern, and the rule's values are pinned
 - monthly dealer-ranking tests: all 24 months are checked against an independent CSV oracle using exact `Fraction` arithmetic; limit behavior, raw-versus-rounded ordering, deterministic ties, missing/zero-target exclusion, SQL structure, API validation/error mapping, non-null response fields and regression behavior are pinned
 - dealer funnel ranking tests: all 24 months, exact ties, raw conversion precision, inclusive minimum-leads filtering, bigint bounds, eligibility and empty-result semantics, response validation and shared serializer delegation
 - dealer funnel opportunity tests: independent Fraction oracle, complete regional benchmarks, missing rows, zero counts, precision and tie ordering, threshold reranking, post-rank limits, exact HTTP forwarding, response validation and OpenAPI contracts
 - dealer funnel movement tests: independent exact CSV oracle across 23 comparisons, adjacent-month existence precedence, both-month thresholds, missing and zero counts, signed precision, authoritative ordering, response validation and OpenAPI contracts
 - dealer funnel scorecard tests: independent exact CSV oracle over 960 dealer-months, reconciliation with the Day 30 to 35 functions, composed-read contradictions mapped to 500, exact forwarding, malformed-month and dealer-first precedence, single-record cardinality, precision of tiny signed and positive values, response validation and OpenAPI counts
+- dealer action plan tests: pure exact-arithmetic rules and ordering, database consistency and authoritative passthrough, nested required/nullability contracts, HTTP precedence, real database parity and unchanged existing routes
 - cross-region snapshot tests: all 24 months are checked against an independent CSV oracle and reconciled to the regional-history and network-trend queries; weighted achievement, alphabetical region ordering, missing/zero-target states, integer JSON types, OpenAPI model reuse, error translation and regression behavior are pinned
 - single-source protection: the month regex literal must appear exactly once in `src/`, in `src/db.py`
 
 ### Continuous integration
 
-GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request and can also be started manually. On a fresh `ubuntu-24.04` runner it installs Python 3.12.7 and `requirements-dev.txt`, starts a `postgres:18.6` service container, builds the database from `sql/01_schema.sql`, `sql/02_load.sql` and `sql/03_views.sql` (the loader reads the CSV files committed in `data/`), then runs Black, Ruff and the full pytest suite. The Ubuntu release, PostgreSQL version and Python version are pinned to reduce environment drift. Black and Ruff check `src/db.py`, `src/api.py`, `src/models.py` and `tests`; the old Day 1-4 scripts are not linted in CI.
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request and can also be started manually. On a fresh `ubuntu-24.04` runner it installs Python 3.12.7 and `requirements-dev.txt`, starts a `postgres:18.6` service container, builds the database from `sql/01_schema.sql`, `sql/02_load.sql` and `sql/03_views.sql` (the loader reads the CSV files committed in `data/`), then runs Black, Ruff and the full pytest suite. The Ubuntu release, PostgreSQL version and Python version are pinned to reduce environment drift. Black and Ruff check `src/db.py`, `src/api.py`, `src/models.py`, `src/actions.py` and `tests`; the old Day 1-4 scripts are not linted in CI.
 
 ## Definitions
 
@@ -405,12 +522,12 @@ The Day 36 database scorecard tests independently check all 960 dealer-months an
 - All data is synthetic, so the findings demonstrate the analytical method, not real-world conclusions.
 - Months of supply currently uses September sales only.
 - The 80%, 90-day, 4-month, and 30% thresholds are business-rule assumptions and should be validated and tuned with stakeholders in a real deployment.
-- Month-aware performance analytics are available through SQL, the Python query layer, `GET /performance?month=YYYY-MM` (all dealers for one month), `GET /dealers/{dealer_id}/performance` (one dealer's monthly history), `GET /regions/{region}/performance` (weighted regional monthly history), `GET /performance/trend` (weighted network-wide monthly history), `GET /performance/ranking?month=YYYY-MM` (ranked dealers for one month), `GET /performance/regions?month=YYYY-MM` (all five regions for one month), `GET /performance/models?month=YYYY-MM` (network vehicle-model performance for one month), `GET /performance/funnel?month=YYYY-MM` (regional lead funnel performance for one month), `GET /performance/funnel/trend?start=&end=` (network-wide monthly lead-funnel trend), `GET /dealers/{dealer_id}/funnel?start=&end=` (one dealer's monthly lead-funnel history), `GET /performance/funnel/ranking?month=YYYY-MM` (dealer conversion ranking), `GET /performance/funnel/opportunities?month=YYYY-MM` (regional benchmark opportunities), `GET /performance/funnel/movement?month=YYYY-MM` (adjacent-month conversion movement) and `GET /dealers/{dealer_id}/funnel/scorecard?month=YYYY-MM` (one dealer's composed funnel scorecard). Dealer, regional and network history can be limited with inclusive `start` and `end` bounds; ranking has its own optional bounded `limit`. The month-aware analytical data cover October 2024 through September 2026.
+- Month-aware performance analytics are available through SQL, the Python query layer, `GET /performance?month=YYYY-MM` (all dealers for one month), `GET /dealers/{dealer_id}/performance` (one dealer's monthly history), `GET /regions/{region}/performance` (weighted regional monthly history), `GET /performance/trend` (weighted network-wide monthly history), `GET /performance/ranking?month=YYYY-MM` (ranked dealers for one month), `GET /performance/regions?month=YYYY-MM` (all five regions for one month), `GET /performance/models?month=YYYY-MM` (network vehicle-model performance for one month), `GET /performance/funnel?month=YYYY-MM` (regional lead funnel performance for one month), `GET /performance/funnel/trend?start=&end=` (network-wide monthly lead-funnel trend), `GET /dealers/{dealer_id}/funnel?start=&end=` (one dealer's monthly lead-funnel history), `GET /performance/funnel/ranking?month=YYYY-MM` (dealer conversion ranking), `GET /performance/funnel/opportunities?month=YYYY-MM` (regional benchmark opportunities), `GET /performance/funnel/movement?month=YYYY-MM` (adjacent-month conversion movement) and `GET /dealers/{dealer_id}/funnel/scorecard?month=YYYY-MM` (one dealer's composed funnel scorecard) and `GET /dealers/{dealer_id}/funnel/actions?month=YYYY-MM` (one dealer's action plan). Dealer, regional and network history can be limited with inclusive `start` and `end` bounds; ranking has its own optional bounded `limit`. The month-aware analytical data cover October 2024 through September 2026.
 - `inventory_supply`, `dealer_scorecard` and the endpoints built on them (`GET /dealers`, `GET /dealers/{dealer_id}`, `GET /dealers/at-risk` and `GET /regions/summary`) remain fixed to September 2026. Inventory is a single snapshot as of September 30, 2026, so historical inventory and risk analysis is not yet month-aware.
 - Dealer, regional and network history range filters are limited to month precision (`YYYY-MM`); daily or arbitrary-date filtering is not implemented.
 - `GET /performance/funnel` defines sales completeness at dealer-month grain: an aggregated sales dealer-month is enough, so completeness does not require all eight vehicle-model rows.
 - Funnel rates are same-month operational approximations rather than cohort measures; the current endpoint does not model lead-to-sale lag or attribution across months.
-- Funnel analytics now cover five-row regional snapshots through `GET /performance/funnel`, dealer-level monthly history through `GET /dealers/{dealer_id}/funnel`, the network-wide monthly trend through `GET /performance/funnel/trend`, dealer conversion ranking through `GET /performance/funnel/ranking`, regional benchmark opportunities through `GET /performance/funnel/opportunities`, adjacent-month movement through `GET /performance/funnel/movement`, and the composed dealer scorecard through `GET /dealers/{dealer_id}/funnel/scorecard`.
+- Funnel analytics now cover five-row regional snapshots through `GET /performance/funnel`, dealer-level monthly history through `GET /dealers/{dealer_id}/funnel`, the network-wide monthly trend through `GET /performance/funnel/trend`, dealer conversion ranking through `GET /performance/funnel/ranking`, regional benchmark opportunities through `GET /performance/funnel/opportunities`, adjacent-month movement through `GET /performance/funnel/movement`, the composed dealer scorecard through `GET /dealers/{dealer_id}/funnel/scorecard`, and the action plan through `GET /dealers/{dealer_id}/funnel/actions`.
 - `GET /dealers/{dealer_id}/funnel` returns raw, unrounded rates for every dealer-month, including months with very small lead counts; that history endpoint has no minimum-leads threshold.
 - `GET /performance/funnel/trend` defines its month spine by `leads_monthly`: a month with sales rows but no lead rows is absent rather than zero-filled.
 - `GET /performance/funnel/trend` computes network completeness by row existence: if any dealer lacks a lead row, that month's network leads, test drives and all three rates are null; if any dealer lacks an aggregated sales dealer-month, network units sold and the two sale rates are null. Rates are raw, unrounded ratios of network sums with no minimum-leads threshold, and a zero denominator yields null.
@@ -419,7 +536,7 @@ The Day 36 database scorecard tests independently check all 960 dealer-months an
 - The month-existence check and ranking read are separate SQL statements. Concurrent changes to lead data between those reads can affect the distinction between a missing month and an existing month with no eligible dealers; the query does not guarantee a shared snapshot across both reads.
 - A real dealer with no lead or sales rows returns one row with all six funnel metrics null per funnel month, not a 404; only an unknown dealer ID returns 404. Funnel months are defined by `leads_monthly`, so a month that exists only in sales data does not create a funnel month.
 - The ratio-of-sums contract is independently pinned by a 24-month oracle and a deliberately divergent transactional fixture. A dedicated mean-of-dealer-rates source mutant was not generated because that alternative requires a structural SQL rewrite rather than a safe local substitution.
-- The strict ASCII `YYYY-MM` rule is centralized in `src/db.py` as `MONTH_FORMAT`; `MONTH_QUERY_PATTERN` and the compiled database regex are derived from it. All nineteen FastAPI month parameters now use the shared query pattern and are enumerated by the centralized month-format contract. Required-month and optional-bound validators still keep their different existing error messages by design.
+- The strict ASCII `YYYY-MM` rule is centralized in `src/db.py` as `MONTH_FORMAT`; `MONTH_QUERY_PATTERN` and the compiled database regex are derived from it. All twenty FastAPI month parameters now use the shared query pattern and are enumerated by the centralized month-format contract. Required-month and optional-bound validators still keep their different existing error messages by design.
 - Regional history, network trend and cross-region snapshots now share `monthly_performance_rollup`, a single `GROUPING SETS` definition for weighted achievement and missing/zero-target handling. The view intentionally contains both regional and network grains, so consumers must filter them explicitly; `region IS NULL` means the whole network and relies on `dealers.region` remaining `NOT NULL`. Region-specific filtering is applied to the rollup result, and the implementation does not rely on PostgreSQL pushing that predicate beneath the aggregate. At the current 960 dealer-month base rows, the extra aggregation work is negligible.
 - Fresh loads explicitly run `ANALYZE;` after the final `\copy`. Without planner statistics, the representative rollup query's estimated cost was about 584k; after analysis it fell to about 12.9k. The earlier CI slowdown is consistent with a JIT-enabled server treating the un-analyzed rollup query as an expensive compilation candidate; JIT time was not measured directly.
 - `get_at_risk_dealers()` has no Python-side limit validation, unlike `get_monthly_dealer_ranking()`: a direct call with a limit above `2**63 - 1` raises a database error. The API is protected by the `le=MAX_LIMIT` bound and returns 422.
@@ -432,6 +549,11 @@ The Day 36 database scorecard tests independently check all 960 dealer-months an
 - M12 (default `min_leads` changed from 0 to 10) is killed by schema and forwarding checks, not real-data response differences: the committed fixture has no dealer below 10 leads. M22 (month passed as a keyword) is behavioral-classified by the harness because mock-based exception-mapping tests also fail, not proof of a client-visible difference. Mutation scores cover the selected definitions only, including structural contracts.
 - The dealer funnel scorecard composes separate reads (identity, history, regional snapshot, ranking, opportunities and movement) rather than one transaction snapshot. Concurrent changes between those reads can produce a mixed result without necessarily triggering the consistency checks; observed contradictions such as unexpected not-found errors are reported as HTTP 500. Population counts are network-wide with `min_leads=0` and describe the whole network even for a dealer that is itself unranked.
 - For the scorecard, October 2024 (the first data month) has no prior-month lead rows, so its five prior and movement fields are null. The scorecard reports the same-month benchmark gap and opportunity estimates described above and inherits their limitations; a non-qualifying dealer's negative or zero gap is a descriptive difference, not an opportunity.
+
+- The dealer action plan inherits the scorecard's separate-read limitation and adds a regional snapshot read. Consistency checks reject observed contradictions but cannot guarantee a common transactional snapshot under concurrent writes.
+- Stage diagnosis and action ordering are deterministic managerial heuristics, not causal identification, statistical significance or validated forecasts. No minimum materiality threshold is used; tiny gaps may trigger reviews. Single-stage scenarios hold other inputs fixed and are not additive. Missing or zero denominators remain undefined; operational ratios can exceed 100%.
+- Action-plan field descriptions and broader OpenAPI 404/500 documentation are deferred. The route follows the existing 200/422 documentation convention; runtime errors are tested separately.
+- The Day 37B adjusted mutation score excludes nine documented equivalent/unreachable definitions under the approved input-domain and dependency assumptions (including pandas 3.1.0 boxing); eight exception-only kills were reviewed separately. Mutation scores do not establish exhaustive correctness.
 
 ## Planned Projects
 
