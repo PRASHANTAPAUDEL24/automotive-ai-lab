@@ -5,12 +5,17 @@
 # Purpose: Centralize database connectivity and provide
 # reusable access to the dealer scorecard.
 
+import math
 import os
 import re
+from decimal import Decimal
 from functools import lru_cache
 
+import numpy as np
 import pandas as pd
 from sqlalchemy import create_engine, text
+
+from actions import ActionInputs, FunnelCounts, build_action_plan
 
 
 class InvalidFilterError(ValueError):
@@ -35,6 +40,10 @@ class MonthNotFoundError(ValueError):
 
 class ScorecardConsistencyError(RuntimeError):
     """Raised when composed reads contradict verified scorecard state."""
+
+
+class ActionPlanConsistencyError(RuntimeError):
+    """Raised when composed action-plan reads contradict each other (C1-C12)."""
 
 
 class DealerNotFoundError(ValueError):
@@ -1590,3 +1599,306 @@ def get_dealer_funnel_scorecard(dealer_id, month):
         "movement_dealers": len(movements) if movements is not None else None,
     }
     return pd.DataFrame([record], dtype=object)
+
+
+def _plan_count(value, label):
+    """C5: one dealer or regional count as None or an exact Python int."""
+    if value is None or value is pd.NA:
+        return None
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        raise ActionPlanConsistencyError(f"C5: {label} is a boolean")
+    if isinstance(value, (int, np.integer)):
+        count = int(value)
+    elif isinstance(value, (float, np.floating)):
+        number = float(value)
+        if not (math.isfinite(number) and number.is_integer()):
+            raise ActionPlanConsistencyError(f"C5: {label} is not an integral count")
+        if not 0 <= number <= 2**53:
+            raise ActionPlanConsistencyError(f"C5: {label} is outside 0..2**53")
+        count = int(number)
+    elif isinstance(value, Decimal):
+        if not (value.is_finite() and value == value.to_integral_value()):
+            raise ActionPlanConsistencyError(f"C5: {label} is not an integral count")
+        count = int(value)
+    else:
+        raise ActionPlanConsistencyError(
+            f"C5: {label} has unsupported type {type(value).__name__}"
+        )
+    if count < 0:
+        raise ActionPlanConsistencyError(f"C5: {label} is negative")
+    return count
+
+
+def _plan_display(value, label):
+    """C6: one displayed value as None or a finite float, returned unchanged."""
+    if value is None:
+        return None
+    if not isinstance(value, float):
+        raise ActionPlanConsistencyError(f"C6: {label} is not a float")
+    if not math.isfinite(value):
+        raise ActionPlanConsistencyError(f"C6: {label} is not finite")
+    return value
+
+
+def _plan_int(value):
+    """A non-bool Python int, as the scorecard builds its ranks and counts."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+_ACTION_EVIDENCE_BASIS = {
+    "TEST_DRIVE_CONVERSION_REVIEW": "regional_rate",
+    "SALE_CONVERSION_REVIEW": "regional_rate",
+    "CONVERSION_DECLINE_REVIEW": "prior_month_rate",
+}
+
+
+def get_dealer_funnel_actions(dealer_id, month):
+    """Compose one dealer's monthly action plan (Day 37B, contract B1-B13).
+
+    Read the Day 36 scorecard, then the Day 30 regional snapshot, check that
+    the two reads agree (C1-C8), let the pure engine in ``actions`` make every
+    status, stage, diagnosis, eligibility, scenario and ordering decision
+    from exact counts (C9), and check its output against the displayed values
+    (C10-C12). Every observed contradiction raises
+    ``ActionPlanConsistencyError`` naming its check; errors of the scorecard
+    read propagate unchanged. Checks run in that order and the first failure
+    wins.
+
+    Display values (rates, Day 34 opportunity units, the Day 35 change) are
+    copied from the reads and never recomputed. The result is a JSON-native
+    nested dict: 13 top-level fields, two stage items in funnel order and
+    zero to five actions in sequence order.
+
+    Composition uses independent reads, not a common transaction snapshot.
+    Changes between the reads without an observable contradiction may still
+    affect the result.
+    """
+    _validate_month(month)
+
+    # Read 1 and checks C1-C2.
+    frame = get_dealer_funnel_scorecard(dealer_id, month)
+    if len(frame) != 1:
+        raise ActionPlanConsistencyError(
+            f"C1: expected one scorecard row, got {len(frame)}"
+        )
+    score = frame.iloc[0].to_dict()
+    if score["dealer_id"] != dealer_id or score["month"] != month:
+        raise ActionPlanConsistencyError(
+            "C2: scorecard identity does not match the request"
+        )
+
+    # Read 2 and checks C3-C4.
+    try:
+        snapshot = get_regional_funnel_snapshot(month)
+    except (MonthNotFoundError, DealerNotFoundError) as error:
+        raise ActionPlanConsistencyError(
+            "C3: regional snapshot became unavailable after the scorecard"
+        ) from error
+    rows = [row for row in to_records(snapshot) if row["region"] == score["region"]]
+    if len(rows) != 1:
+        raise ActionPlanConsistencyError(
+            f"C4: expected one snapshot row for the region, got {len(rows)}"
+        )
+    regional = rows[0]
+
+    # C5: counts. Scorecard counts are normalized from the raw row values;
+    # snapshot counts have already passed through to_records.
+    counts = ("leads", "test_drives", "units_sold")
+    dealer = FunnelCounts(*(_plan_count(score[f], f"dealer {f}") for f in counts))
+    region = FunnelCounts(*(_plan_count(regional[f], f"regional {f}") for f in counts))
+
+    # C6: every display value used is a finite number (or null).
+    shown = {
+        "dealer_test_drive_rate_pct": score["test_drive_rate_pct"],
+        "dealer_drive_to_sale_pct": score["drive_to_sale_pct"],
+        "dealer_lead_to_sale_pct": score["lead_to_sale_pct"],
+        "regional_test_drive_rate_pct": regional["test_drive_rate_pct"],
+        "regional_drive_to_sale_pct": regional["drive_to_sale_pct"],
+        "regional_lead_to_sale_pct": score["regional_lead_to_sale_pct"],
+        "snapshot_lead_to_sale_pct": regional["lead_to_sale_pct"],
+        "estimated_opportunity_units": score["estimated_opportunity_units"],
+        "prior_lead_to_sale_pct": score["prior_lead_to_sale_pct"],
+        "lead_to_sale_change_pp": score["lead_to_sale_change_pp"],
+    }
+    shown = {name: _plan_display(value, name) for name, value in shown.items()}
+
+    # C7: the two regional benchmarks agree exactly.
+    if shown["regional_lead_to_sale_pct"] != shown["snapshot_lead_to_sale_pct"]:
+        raise ActionPlanConsistencyError(
+            "C7: scorecard and snapshot regional lead-to-sale rates differ"
+        )
+
+    # C8: movement metadata (rules 1-5 and the approved rule 6).
+    prior_month = score["prior_month"]
+    prior_rate = shown["prior_lead_to_sale_pct"]
+    change = shown["lead_to_sale_change_pp"]
+    rank = score["movement_rank"]
+    population = score["movement_dealers"]
+    if month == "0000-01" and prior_month is not None:
+        raise ActionPlanConsistencyError("C8: 0000-01 has no prior month")
+    if prior_month is None:
+        if any(v is not None for v in (prior_rate, change, rank, population)):
+            raise ActionPlanConsistencyError(
+                "C8: movement information without a prior month"
+            )
+    else:
+        if prior_month != _previous_calendar_month(month):
+            raise ActionPlanConsistencyError(
+                "C8: prior month is not the previous calendar month"
+            )
+        if not (_plan_int(population) and population >= 0):
+            raise ActionPlanConsistencyError(
+                "C8: movement population is not a non-negative int"
+            )
+    if (change is None) != (rank is None):
+        raise ActionPlanConsistencyError(
+            "C8: change and movement rank must be null together"
+        )
+    if change is not None and (
+        prior_month is None
+        or prior_rate is None
+        or not (_plan_int(rank) and 1 <= rank <= population)
+    ):
+        raise ActionPlanConsistencyError(
+            "C8: change without a prior rate or with an invalid movement rank"
+        )
+    if prior_rate is not None and prior_rate < 0:
+        raise ActionPlanConsistencyError("C8: prior lead-to-sale rate is negative")
+
+    # Engine, called exactly once, and check C9.
+    try:
+        plan = build_action_plan(
+            ActionInputs(dealer=dealer, region=region, lead_to_sale_change_pp=change)
+        )
+    except (TypeError, ValueError) as error:
+        raise ActionPlanConsistencyError(
+            "C9: the action engine rejected the composed inputs"
+        ) from error
+
+    # C10-C11: displayed rates agree with the engine's exact rates.
+    exact = {
+        "dealer_test_drive_rate_pct": plan.rates.dealer_test_drive_rate_pct,
+        "dealer_drive_to_sale_pct": plan.rates.dealer_drive_to_sale_pct,
+        "dealer_lead_to_sale_pct": plan.rates.dealer_lead_to_sale_pct,
+        "regional_test_drive_rate_pct": plan.rates.regional_test_drive_rate_pct,
+        "regional_drive_to_sale_pct": plan.rates.regional_drive_to_sale_pct,
+        "regional_lead_to_sale_pct": plan.rates.regional_lead_to_sale_pct,
+    }
+    for name, value in exact.items():
+        if (shown[name] is None) != (value is None):
+            raise ActionPlanConsistencyError(f"C10: {name} nullness disagrees")
+    for name, value in exact.items():
+        display = shown[name]
+        if value is None:
+            continue
+        if value == 0:
+            if display != 0.0:
+                raise ActionPlanConsistencyError(f"C11: {name} must display 0.0")
+        elif not (
+            display > 0
+            and math.isclose(display, float(value), rel_tol=1e-9, abs_tol=0.0)
+        ):
+            raise ActionPlanConsistencyError(f"C11: {name} is not the exact rate")
+
+    # C12: opportunity agreement (status comes from the engine).
+    opportunity = shown["estimated_opportunity_units"]
+    opportunity_rank = score["opportunity_rank"]
+    opportunity_dealers = score["opportunity_dealers"]
+    below = plan.conversion_status.value == "below_benchmark"
+    if below != (opportunity is not None):
+        raise ActionPlanConsistencyError(
+            "C12: below_benchmark disagrees with the opportunity"
+        )
+    if (opportunity_rank is None) != (opportunity is None):
+        raise ActionPlanConsistencyError(
+            "C12: opportunity rank and opportunity must be null together"
+        )
+    if not (_plan_int(opportunity_dealers) and opportunity_dealers >= 0):
+        raise ActionPlanConsistencyError(
+            "C12: opportunity population is not a non-negative int"
+        )
+    if opportunity is not None and not (
+        opportunity > 0
+        and _plan_int(opportunity_rank)
+        and 1 <= opportunity_rank <= opportunity_dealers
+    ):
+        raise ActionPlanConsistencyError(
+            "C12: opportunity is not positive or its rank is out of range"
+        )
+
+    # Attach display values; every decision above came from the engine.
+    stage_display = {
+        "test_drive": (
+            shown["dealer_test_drive_rate_pct"],
+            shown["regional_test_drive_rate_pct"],
+        ),
+        "sale": (
+            shown["dealer_drive_to_sale_pct"],
+            shown["regional_drive_to_sale_pct"],
+        ),
+    }
+    stages = []
+    for item in plan.stages:
+        dealer_rate, regional_rate = stage_display[item.stage.value]
+        stages.append(
+            {
+                "stage": item.stage.value,
+                "dealer_rate_pct": dealer_rate,
+                "regional_rate_pct": regional_rate,
+                "relative_rate": (
+                    None if item.relative_rate is None else float(item.relative_rate)
+                ),
+                "assessment": item.assessment.value,
+                "reason": None if item.reason is None else item.reason.value,
+            }
+        )
+
+    evidence = {
+        "TEST_DRIVE_CONVERSION_REVIEW": stage_display["test_drive"],
+        "SALE_CONVERSION_REVIEW": stage_display["sale"],
+        "CONVERSION_DECLINE_REVIEW": (shown["dealer_lead_to_sale_pct"], prior_rate),
+    }
+    actions = []
+    for item in plan.actions:
+        dealer_value, comparison_value = evidence.get(item.code.value, (None, None))
+        actions.append(
+            {
+                "sequence": item.sequence,
+                "code": item.code.value,
+                "category": item.category.value,
+                "stage": None if item.stage is None else item.stage.value,
+                "title": item.title,
+                "investigation_prompt": item.investigation_prompt,
+                "dealer_value": dealer_value,
+                "comparison_value": comparison_value,
+                "comparison_basis": _ACTION_EVIDENCE_BASIS.get(item.code.value),
+                "missing_fields": list(item.missing_fields),
+                "scenario_units": (
+                    None if item.scenario_units is None else float(item.scenario_units)
+                ),
+                "scenario_status": item.scenario_status.value,
+                "scenario_reason": (
+                    None if item.scenario_reason is None else item.scenario_reason.value
+                ),
+            }
+        )
+
+    return {
+        "dealer_id": dealer_id,
+        "dealer_name": score["dealer_name"],
+        "region": score["region"],
+        "month": month,
+        "conversion_status": plan.conversion_status.value,
+        "lead_to_sale_pct": shown["dealer_lead_to_sale_pct"],
+        "regional_lead_to_sale_pct": shown["regional_lead_to_sale_pct"],
+        "estimated_opportunity_units": opportunity,
+        "prior_lead_to_sale_pct": prior_rate,
+        "lead_to_sale_change_pp": change,
+        "stage_diagnosis": (
+            None if plan.stage_diagnosis is None else plan.stage_diagnosis.value
+        ),
+        "stages": stages,
+        "actions": actions,
+    }
