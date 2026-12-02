@@ -4,6 +4,8 @@
 # Author: Prashanta Paudel
 # Purpose: Define validated API response schemas for dealer and regional analytics.
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -479,3 +481,70 @@ class DealerFunnelScorecard(BaseModel):
         ...,
         description="Number of dealers comparable in both months. Null when the prior month has no lead data.",
     )
+
+
+class StageAssessmentItem(BaseModel):
+    """One funnel stage's assessment against its regional benchmark."""
+
+    stage: Literal["test_drive", "sale"]
+    dealer_rate_pct: float | None
+    regional_rate_pct: float | None
+    relative_rate: float | None
+    assessment: Literal["below_benchmark", "at_or_above_benchmark", "not_assessable"]
+    reason: (
+        Literal[
+            "DEALER_LEADS_MISSING",
+            "DEALER_ZERO_LEADS",
+            "DEALER_SALES_MISSING",
+            "DEALER_ZERO_TEST_DRIVES",
+            "REGIONAL_BENCHMARK_UNAVAILABLE",
+        ]
+        | None
+    )
+
+
+class DealerAction(BaseModel):
+    """An investigation action with evidence and an optional single-stage scenario."""
+
+    sequence: int = Field(..., ge=1)
+    code: Literal[
+        "DATA_REPORTING_CHECK",
+        "LEAD_ACTIVITY_CHECK",
+        "TEST_DRIVE_CONVERSION_REVIEW",
+        "SALE_CONVERSION_REVIEW",
+        "CONVERSION_DECLINE_REVIEW",
+    ]
+    category: Literal["data_quality", "benchmark_gap", "trend"]
+    stage: Literal["test_drive", "sale"] | None
+    title: str
+    investigation_prompt: str
+    dealer_value: float | None
+    comparison_value: float | None
+    comparison_basis: Literal["regional_rate", "prior_month_rate"] | None
+    missing_fields: list[str]
+    scenario_units: float | None
+    scenario_status: Literal["estimated", "undefined", "not_applicable"]
+    scenario_reason: Literal["DEALER_ZERO_TEST_DRIVES", "DEALER_SALES_MISSING"] | None
+
+
+class DealerActionPlan(BaseModel):
+    """A dealer-month's managerial investigations, not causal claims or forecasts."""
+
+    dealer_id: int
+    dealer_name: str
+    region: str
+    month: str
+    conversion_status: Literal[
+        "conversion_undefined",
+        "benchmark_unavailable",
+        "below_benchmark",
+        "at_or_above_benchmark",
+    ]
+    lead_to_sale_pct: float | None
+    regional_lead_to_sale_pct: float | None
+    estimated_opportunity_units: float | None
+    prior_lead_to_sale_pct: float | None
+    lead_to_sale_change_pp: float | None
+    stage_diagnosis: Literal["test_drive", "sale", "both"] | None
+    stages: list[StageAssessmentItem] = Field(..., min_length=2, max_length=2)
+    actions: list[DealerAction] = Field(..., max_length=5)

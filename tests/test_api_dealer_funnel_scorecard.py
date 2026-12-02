@@ -788,15 +788,15 @@ def test_openapi_counts_22_required_16_nullable_19_paths_19_month_parameters():
     assert len(model["required"]) == 22
     assert len(nullable) == 16
     assert len(NON_NULL) == 6
-    assert len(schema["paths"]) == 19
+    assert len(schema["paths"]) == 20
     pairs = month_pattern_pairs()
-    assert len(pairs) == 19
+    assert len(pairs) == 20
     assert (TEMPLATE, "month") in pairs
 
 
 def test_month_parameter_registry_matches_the_openapi_schema():
-    assert len(MONTH_PARAMETERS) == 19
-    assert len(set(MONTH_PARAMETERS)) == 19
+    assert len(MONTH_PARAMETERS) == 20
+    assert len(set(MONTH_PARAMETERS)) == 20
     assert (TEMPLATE, "month") in MONTH_PARAMETERS
     assert set(MONTH_PARAMETERS) == month_pattern_pairs()
 

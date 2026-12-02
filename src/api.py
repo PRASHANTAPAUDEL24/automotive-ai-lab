@@ -19,6 +19,7 @@ from db import (
     RegionNotFoundError,
     get_at_risk_dealers,
     get_dealer,
+    get_dealer_funnel_actions,
     get_dealer_funnel_history,
     get_dealer_funnel_movement,
     get_dealer_funnel_opportunities,
@@ -39,6 +40,7 @@ from db import (
 )
 from models import (
     Dealer,
+    DealerActionPlan,
     DealerFunnelScorecard,
     DealerMonthlyFunnel,
     ModelMonthlyPerformance,
@@ -202,6 +204,37 @@ def dealer_funnel_scorecard(
     if len(records) != 1:
         raise RuntimeError("Scorecard query must return exactly one row")
     return records[0]
+
+
+@app.get(
+    "/dealers/{dealer_id}/funnel/actions",
+    response_model=DealerActionPlan,
+)
+def dealer_funnel_actions(
+    dealer_id: int,
+    month: str = Query(
+        ...,
+        pattern=MONTH_QUERY_PATTERN,
+        description="Month in YYYY-MM format.",
+    ),
+):
+    """Return one dealer's monthly investigation plan, not a forecast.
+
+    Request and not-found errors follow the scorecard contract. Internal
+    consistency errors propagate as 500 without exposing their details.
+    """
+    try:
+        return get_dealer_funnel_actions(dealer_id, month)
+    except InvalidMonthError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=str(error),
+        ) from error
+    except (DealerNotFoundError, MonthNotFoundError) as error:
+        raise HTTPException(
+            status_code=404,
+            detail=str(error),
+        ) from error
 
 
 @app.get("/dealers/at-risk", response_model=list[RankedDealer])

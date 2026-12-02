@@ -39,6 +39,7 @@ MONTH_PARAMETERS = [
     ("/dealers/{dealer_id}/funnel", "start"),
     ("/dealers/{dealer_id}/funnel", "end"),
     ("/dealers/{dealer_id}/funnel/scorecard", "month"),
+    ("/dealers/{dealer_id}/funnel/actions", "month"),
 ]
 
 
