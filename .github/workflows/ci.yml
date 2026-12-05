@@ -60,10 +60,10 @@ jobs:
           psql -v ON_ERROR_STOP=1 -f sql/03_views.sql
 
       - name: Check formatting (Black)
-        run: python -m black --check src/db.py src/api.py src/models.py src/actions.py tests
+        run: python -m black --check src/db.py src/api.py src/models.py src/actions.py src/interventions.py tests
 
       - name: Lint (Ruff)
-        run: python -m ruff check src/db.py src/api.py src/models.py src/actions.py tests
+        run: python -m ruff check src/db.py src/api.py src/models.py src/actions.py src/interventions.py tests
 
       - name: Run tests
         run: python -m pytest -q --durations=15
